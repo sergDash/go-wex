@@ -5,8 +5,8 @@
 // 3. call() — единственное место разбора конверта: сначала error, затем
 //    result, как в Go сначала проверяют err, а потом берут значение.
 // 4. Ответ ложится в поля стейта, и wex перерисовывает изменившиеся узлы.
-//    Обновление идёт по кнопке, без опроса: канал обновлений — сценарий
-//    SC-16, он ещё не сделан.
+//    Обновления приходят по каналу (SC-16): соединение EventSource живёт
+//    вне стейта, а последнее сообщение канал закрывает.
 //
 // --- Аудит wex, 2026-11-26 ---
 //
@@ -41,6 +41,10 @@ $(function () {
     // streamSource — открытый поток порций. Объект живёт вне стейта:
     // это транспорт, а не данные страницы.
     var streamSource = null;
+
+    // progressSource — открытый канал обновлений хода работы. Закрывается
+    // на последнем снимке: подписываться на законченный ход больше не к чему.
+    var progressSource = null;
 
     var colors = ['красный', 'зелёный', 'синий', 'жёлтый'];
     var cities = ['Москва', 'Санкт-Петербург', 'Казань', 'Новосибирск', 'Екатеринбург'];
@@ -156,8 +160,15 @@ $(function () {
         logResult: '',
         streamCount: 5,
         streamMs: 300,
+        streamBreak: 0,
         streamParts: [],
         streamDone: false,
+        // Ход работы: состояние и число шагов приходят снимком по каналу
+        // обновлений, а полоса рисуется из списка шагов.
+        progressState: 'idle',
+        progressText: '',
+        progressNote: '',
+        progressSteps: [],
         eventText: 'напоминание',
         eventSeconds: 10,
         selects: {
@@ -408,6 +419,9 @@ $(function () {
                 // Стартовый статус — тоже текст из словаря: без него строка
                 // связи стояла бы на языке, которого больше нигде нет.
                 state.status = word(bundle.texts, 'common', 'checking', 'проверяем связь с сервером…');
+                // Подпись хода работы до первого запуска: «работа ещё
+                // не ставилась».
+                state.progressNote = word(bundle.texts, 'httpapi', 'updates_empty', 'работа ещё не ставилась');
                 document.documentElement.lang = bundle.lang;
             });
         });
@@ -881,8 +895,27 @@ $(function () {
 
             const parts = Number(state.streamCount) || 5;
             const ms = Number(state.streamMs) || 0;
-            const source = new EventSource('/api/demo/stream?parts=' + parts + '&ms=' + ms);
+            const breakAt = Number(state.streamBreak) || 0;
+            const source = new EventSource('/api/demo/stream?parts=' + parts + '&ms=' + ms + '&breakAt=' + breakAt);
             streamSource = source;
+
+            // reset приходит, когда продолжать нечем: сервер отдаёт полное
+            // состояние, и клиент рисует текст заново, а не склеивает хвост.
+            source.addEventListener('reset', function (event) {
+                const reset = JSON.parse(event.data);
+                const list = [];
+
+                for (let i = 0; i < reset.parts.length; i++) {
+                    list.push({
+                        id: reset.parts[i],
+                        text: fill(word(state.texts, 'httpapi', 'stream_part', 'порция {1}'), [reset.parts[i]])
+                    });
+                }
+                state.streamParts = list;
+                source.close();
+                streamSource = null;
+                state.streamDone = true;
+            });
 
             source.onmessage = function (event) {
                 const item = JSON.parse(event.data);
@@ -905,10 +938,105 @@ $(function () {
                 if (streamSource !== source) {
                     return;
                 }
+                // Сервер закрыл связь нарочно или она оборвалась: браузер
+                // переподключится и пришлёт Last-Event-ID, поэтому поток
+                // продолжается, а не обрывается с ошибкой.
+                if (source.readyState === EventSource.CONNECTING) {
+                    return;
+                }
                 source.close();
                 streamSource = null;
                 state.failure = word(state.texts, 'httpapi', 'stream_failed', 'поток прерван');
             };
+        };
+    });
+
+    // applyProgress кладёт снимок хода в стейт: подпись состояния, список
+    // шагов для полосы и пояснение, если ждать больше нечего.
+    function applyProgress(state, snap) {
+        state.progressState = snap.state;
+        state.progressText = word(state.texts, 'jobs', 'status_' + snap.state, snap.state);
+
+        const steps = [];
+        for (let i = 1; i <= snap.total; i++) {
+            steps.push({ n: i, done: i <= snap.done });
+        }
+        state.progressSteps = steps;
+
+        if (snap.state === 'done') {
+            state.progressNote = word(state.texts, 'httpapi', 'updates_closed', 'ход закончен');
+            return;
+        }
+        if (snap.state === 'failed') {
+            state.progressNote = word(state.texts, 'httpapi', 'updates_aborted', 'ход прерван отказом');
+            return;
+        }
+        if (snap.state === 'idle') {
+            state.progressNote = word(state.texts, 'httpapi', 'updates_empty', 'работа ещё не ставилась');
+            return;
+        }
+        state.progressNote = '';
+    }
+
+    // watchProgress открывает канал обновлений и закрывает его на снимке,
+    // после которого ждать нечего. Соединение живёт вне стейта.
+    function watchProgress(state) {
+        const source = new EventSource('/api/demo/progress/events');
+        progressSource = source;
+
+        source.onmessage = function (event) {
+            const snap = JSON.parse(event.data);
+            applyProgress(state, snap);
+
+            if (snap.state !== 'queued' && snap.state !== 'running') {
+                source.close();
+                progressSource = null;
+            }
+        };
+
+        source.onerror = function () {
+            // Ошибка приходит и при собственном закрытии, поэтому
+            // проверяется, что канал всё ещё тот же.
+            if (progressSource !== source) {
+                return;
+            }
+            source.close();
+            progressSource = null;
+            state.failure = word(state.texts, 'httpapi', 'updates_failed', 'канал обновлений прерван');
+        };
+    }
+
+    // loadProgress спрашивает текущий ход при открытии страницы: если работа
+    // уже идёт, полоса покажет её, а не пустое место.
+    function loadProgress(state) {
+        call('/api/demo/progress').then(function (snap) {
+            applyProgress(state, snap);
+            if (snap.state === 'queued' || snap.state === 'running') {
+                watchProgress(state);
+            }
+        }).catch(function (error) {
+            state.failure = describeError(error);
+        });
+    }
+
+    // startProgress ставит работу с ходом и подписывается на обновления.
+    // Канал не считается действием человека, поэтому работа начнётся через
+    // порог простоя, а не после закрытия вкладки.
+    view.method('startProgress', function (state) {
+        return function () {
+            if (progressSource) {
+                progressSource.close();
+                progressSource = null;
+            }
+
+            call('/api/demo/progress', { method: 'POST' })
+                .then(function (snap) {
+                    applyProgress(state, snap);
+                    watchProgress(state);
+                })
+                .catch(function (error) {
+                    state.failure = describeError(error);
+                });
         };
     });
 
@@ -983,5 +1111,9 @@ $(function () {
                 state0.langError = 'нет текстов: ' + missing.join(', ');
             }
             view.mount();
+
+            // Текущий ход работы спрашивается после отрисовки: страница уже
+            // видна, а полоса дополнится, когда придёт ответ.
+            loadProgress(state0);
         });
 });

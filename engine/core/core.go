@@ -54,6 +54,10 @@ type Module interface {
 type Registry interface {
 	HTTP(method, path string, h Handler)
 	HTTPRaw(method, path string, h http.Handler)
+	// HTTPUpdates — сырой маршрут обновлений: клиент получает изменения
+	// состояния по каналу и не производит их. Запрос не считается действием
+	// человека, иначе открытый канал запирал бы фоновую работу.
+	HTTPUpdates(method, path string, h http.Handler)
 	Job(kind string, spec jobs.Spec) error
 	Event(kind string, rule events.Rule) error
 	Service(s service.Service)

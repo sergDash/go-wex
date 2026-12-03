@@ -52,6 +52,12 @@ func (r *testRegistry) HTTPRaw(method, path string, h http.Handler) {
 	r.raw[method+" "+path] = h
 }
 
+// HTTPUpdates запоминает маршрут обновлений: по нему проверяется, что поток
+// прогресса объявлен и что запрос не считается действием человека.
+func (r *testRegistry) HTTPUpdates(method, path string, h http.Handler) {
+	r.raw[method+" "+path] = h
+}
+
 func (r *testRegistry) Job(kind string, spec jobs.Spec) error {
 	r.specs[jobs.Kind(kind)] = spec
 	return nil
@@ -92,6 +98,8 @@ func TestRegister(t *testing.T) {
 		"POST /api/demo/jobs",
 		"GET /api/demo/jobs/{id}",
 		"POST /api/demo/generate",
+		"POST /api/demo/progress",
+		"GET /api/demo/progress",
 	} {
 		if _, ok := reg.routes[key]; !ok {
 			t.Fatalf("маршрут %q не объявлен", key)
@@ -108,6 +116,12 @@ func TestRegister(t *testing.T) {
 	}
 	if _, ok := reg.raw["GET /api/demo/stream"]; !ok {
 		t.Fatal("сырой маршрут потока не объявлен")
+	}
+	if _, ok := reg.raw["GET /api/demo/progress/events"]; !ok {
+		t.Fatal("маршрут обновлений прогресса не объявлен")
+	}
+	if spec, ok := reg.specs[progressKind]; !ok || spec.Handler == nil || spec.MinIdle != defaultMinIdle {
+		t.Fatalf("вид работы с прогрессом: %+v", spec)
 	}
 	if spec, ok := reg.specs[eventKind]; !ok || spec.Handler == nil {
 		t.Fatalf("вид работы события: %+v", spec)
@@ -424,10 +438,87 @@ func TestStreamParts(t *testing.T) {
 		t.Fatalf("тип ответа: %q", got)
 	}
 	body := rec.Body.String()
-	for _, want := range []string{`data: {"part":1}`, `data: {"part":2}`, `data: {"done":true}`} {
+	for _, want := range []string{`id: 1`, `data: {"part":1}`, `id: 2`, `data: {"part":2}`, `data: {"done":true}`} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("в теле нет %q: %s", want, body)
 		}
+	}
+}
+
+// TestStreamResume — повторная подписка продолжает с порции после
+// Last-Event-ID: уже показанное не приходит второй раз.
+func TestStreamResume(t *testing.T) {
+	m := &module{journal: journal.Discard{}}
+	req := httptest.NewRequest(http.MethodGet, "/api/demo/stream?parts=4&ms=0", nil)
+	req.Header.Set("Last-Event-ID", "2")
+	rec := httptest.NewRecorder()
+
+	m.stream(rec, req)
+
+	body := rec.Body.String()
+	for _, unwanted := range []string{`"part":1`, `"part":2`} {
+		if strings.Contains(body, unwanted) {
+			t.Fatalf("повтор показанного %q: %s", unwanted, body)
+		}
+	}
+	for _, want := range []string{`id: 3`, `id: 4`, `{"done":true}`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("в теле нет %q: %s", want, body)
+		}
+	}
+}
+
+// TestStreamBreak — нарочный обрыв после порции: первая подписка обрывается
+// без конца, вторая с Last-Event-ID доигрывает остаток.
+func TestStreamBreak(t *testing.T) {
+	m := &module{journal: journal.Discard{}}
+
+	first := httptest.NewRequest(http.MethodGet, "/api/demo/stream?parts=4&ms=0&breakAt=2", nil)
+	firstRec := httptest.NewRecorder()
+	m.stream(firstRec, first)
+
+	body := firstRec.Body.String()
+	if !strings.Contains(body, `"part":2`) {
+		t.Fatalf("до обрыва нет второй порции: %s", body)
+	}
+	for _, unwanted := range []string{`"part":3`, `{"done":true}`} {
+		if strings.Contains(body, unwanted) {
+			t.Fatalf("обрыв не сработал, в теле %q: %s", unwanted, body)
+		}
+	}
+
+	second := httptest.NewRequest(http.MethodGet, "/api/demo/stream?parts=4&ms=0&breakAt=2", nil)
+	second.Header.Set("Last-Event-ID", "2")
+	secondRec := httptest.NewRecorder()
+	m.stream(secondRec, second)
+
+	rest := secondRec.Body.String()
+	for _, want := range []string{`id: 3`, `id: 4`, `{"done":true}`} {
+		if !strings.Contains(rest, want) {
+			t.Fatalf("после продолжения нет %q: %s", want, rest)
+		}
+	}
+}
+
+// TestStreamReset — продолжать нечем: клиент уже получил больше порций,
+// поэтому вместо хвоста приходит полное состояние и поток закрывается.
+func TestStreamReset(t *testing.T) {
+	m := &module{journal: journal.Discard{}}
+	req := httptest.NewRequest(http.MethodGet, "/api/demo/stream?parts=2&ms=0", nil)
+	req.Header.Set("Last-Event-ID", "9")
+	rec := httptest.NewRecorder()
+
+	m.stream(rec, req)
+
+	body := rec.Body.String()
+	if !strings.Contains(body, "event: reset") {
+		t.Fatalf("нет события reset: %s", body)
+	}
+	if !strings.Contains(body, `{"total":2,"parts":[1,2]}`) {
+		t.Fatalf("reset без полного состояния: %s", body)
+	}
+	if strings.Contains(body, `{"done":true}`) {
+		t.Fatalf("после reset пришёл признак конца: %s", body)
 	}
 }
 
@@ -499,6 +590,56 @@ func TestGenerateQueued(t *testing.T) {
 	}
 	if _, status, _, err := d.Get(context.Background(), view.ID); err != nil || status != jobs.StatusDone {
 		t.Fatalf("ход в очереди: status=%q err=%v", status, err)
+	}
+}
+
+// TestProgress — работа с ходом: постановка отдаёт снимок, повторное нажатие
+// второй работы не заводит, шаги доводят ход до конца.
+func TestProgress(t *testing.T) {
+	m := &module{journal: journal.Discard{}, progress: &progressRun{}, progressDelay: 0}
+
+	reg := jobs.NewRegistry()
+	if err := reg.Add(progressKind, jobs.Spec{
+		Class:   jobs.ClassBackground,
+		Handler: m.progressJob,
+	}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	m.disp = jobs.NewDispatcher(jobs.NewMemoryQueue(), reg)
+
+	request := httptest.NewRequest(http.MethodPost, "/api/demo/progress", nil)
+	value, err := m.startProgress(request)
+	if err != nil {
+		t.Fatalf("startProgress: %v", err)
+	}
+	first := value.(progressView)
+	if first.State != progressQueued || first.Total != progressSteps || first.Done != 0 {
+		t.Fatalf("снимок постановки: %+v", first)
+	}
+
+	// Повторное нажатие, пока ход жив, второй работы не ставит.
+	value, err = m.startProgress(request)
+	if err != nil {
+		t.Fatalf("повторная постановка: %v", err)
+	}
+	second := value.(progressView)
+	if second.State != progressQueued {
+		t.Fatalf("снимок повтора: %+v", second)
+	}
+	entries, err := m.disp.List(context.Background())
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("работ в очереди: %d", len(entries))
+	}
+
+	if handled, err := m.disp.Step(context.Background()); err != nil || !handled {
+		t.Fatalf("Step: handled=%v err=%v", handled, err)
+	}
+	done := m.progress.snapshot()
+	if done.State != progressDone || done.Done != progressSteps {
+		t.Fatalf("снимок конца: %+v", done)
 	}
 }
 

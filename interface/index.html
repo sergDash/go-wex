@@ -95,6 +95,7 @@
                 <div class="line">
                     <input class="input" type="number" min="1" max="20" w-bind="streamCount" placeholder="{{ texts.httpapi.stream_count }}">
                     <input class="input" type="number" min="0" max="5000" w-bind="streamMs" placeholder="{{ texts.httpapi.stream_pause }}">
+                    <input class="input period" type="number" min="0" max="20" w-bind="streamBreak" placeholder="{{ texts.httpapi.stream_break }}">
                     <button class="button" w-on="click:startStream">{{ texts.httpapi.stream_start }}</button>
                 </div>
                 <ul class="services" w-if="streamParts.length">
@@ -102,6 +103,29 @@
                 </ul>
                 <p class="note" w-if="streamDone">{{ texts.httpapi.stream_closed }}</p>
                 <p class="note" w-if="!streamParts.length && !streamDone">{{ texts.httpapi.stream_empty }}</p>
+            </section>
+
+            <!--
+                Обновления без опроса: работа идёт в очереди, а страница
+                получает снимок хода по каналу. Канал объявлен маршрутом
+                обновлений, поэтому не считается действием человека.
+            -->
+            <section class="block">
+                <h2 class="caption">
+                    {{ texts.httpapi.updates_title }}
+                    <span class="engine">engine/httpapi</span>
+                </h2>
+                <p class="note" w-html="texts.httpapi.updates_note"></p>
+                <div class="line">
+                    <button class="button" w-on="click:startProgress">{{ texts.httpapi.updates_start }}</button>
+                    <span class="status" w-class="{ 'ok': progressState == 'done' }">
+                        <span class="dot"></span>{{ progressText }}
+                    </span>
+                </div>
+                <ol class="steps" w-if="progressSteps.length">
+                    <li class="step" w-for="step in progressSteps traceby step.n" w-class="{ 'done': step.done }"></li>
+                </ol>
+                <p class="note" w-if="progressNote">{{ progressNote }}</p>
             </section>
 
             <section class="block">

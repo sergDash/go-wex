@@ -425,6 +425,27 @@ x-select {
         }
     }
 
+    // Полоса хода работы: шаги идут в ряд, сделанные подсвечены. Ширину
+    // делит сетка, поэтому полоса занимает всю доступную строку.
+    .steps {
+        display: grid;
+        grid-auto-flow: column;
+        grid-auto-columns: 1fr;
+        gap: 6px;
+        padding: 0;
+        list-style: none;
+
+        .step {
+            height: 10px;
+            border-radius: 999px;
+            background: @border;
+
+            &.done {
+                background: @accent;
+            }
+        }
+    }
+
     // Подпись над таблицей: объясняет, что окно ограничено по высоте.
     .label {
         color: @text-muted;

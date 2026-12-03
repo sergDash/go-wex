@@ -120,6 +120,40 @@ func TestActivityIgnoresStatic(t *testing.T) {
 	}
 }
 
+// TestActivityIgnoresUpdates — маршрут обновлений не считается действием
+// человека. Иначе открытый канал запирал бы фоновую работу, чьи обновления
+// он показывает.
+func TestActivityIgnoresUpdates(t *testing.T) {
+	s := New("127.0.0.1:0", fstest.MapFS{})
+	a := &activityFake{}
+	s.SetActivity(a)
+
+	s.HTTPUpdates("GET", "/api/updates", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "data: 1\n\n")
+	}))
+
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/updates", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("окно: код %d", rec.Code)
+	}
+	if rec.Body.String() != "data: 1\n\n" {
+		t.Fatalf("тело окна: %q", rec.Body.String())
+	}
+	if a.begins != 0 || a.ends != 0 {
+		t.Fatalf("окно прошло через учёт: начал=%d завершил=%d", a.begins, a.ends)
+	}
+
+	// Сырой маршрут по-прежнему считается: по нему скачивают файл
+	// и просят выдать ответ частями.
+	s.HTTPRaw("GET", "/api/raw", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	rawRec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rawRec, httptest.NewRequest(http.MethodGet, "/api/raw", nil))
+	if a.begins != 1 || a.ends != 1 {
+		t.Fatalf("сырой маршрут: начал=%d завершил=%d", a.begins, a.ends)
+	}
+}
+
 // TestStaticRevalidate — статика помечается no-cache и сверяется с сервером:
 // правка файла видна на открытой странице без сброса кэша браузера.
 func TestStaticRevalidate(t *testing.T) {

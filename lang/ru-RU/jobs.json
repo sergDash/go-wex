@@ -17,6 +17,7 @@
   "empty": "Очередь пуста.",
   "refresh": "Обновить очередь",
   "immediate": "сразу",
+  "status_idle": "не начиналась",
   "status_queued": "в очереди",
   "status_running": "выполняется",
   "status_done": "выполнена",

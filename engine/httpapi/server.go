@@ -233,13 +233,28 @@ func (s *Server) HTTP(method, path string, h core.Handler) {
 }
 
 // HTTPRaw регистрирует маршрут, который пишет ответ сам: поток порций,
-// скачивание файла, обновления в одном соединении. Конверт здесь не
-// навязывается: ответ нельзя собрать заранее, а его форму выбирает модуль.
+// скачивание файла. Конверт здесь не навязывается: ответ нельзя собрать
+// заранее, а его форму выбирает модуль. Запрос считается действием человека.
 func (s *Server) HTTPRaw(method, path string, h http.Handler) {
-	s.route(method, path, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.route(method, path, s.rawHandler(h))
+}
+
+// HTTPUpdates регистрирует маршрут обновлений: модуль пишет ответ сам, а
+// запрос не считается действием человека. По такому маршруту клиент получает
+// изменения состояния и не производит их. Без отдельного вида открытый канал
+// держал бы процесс занятым, и фоновая работа не начиналась бы — ровно та,
+// чьи обновления он показывает.
+func (s *Server) HTTPUpdates(method, path string, h http.Handler) {
+	s.mux.Handle(method+" "+path, s.limitBody(s.rawHandler(h)))
+}
+
+// rawHandler оборачивает сырой обработчик перехватом паники: ответ мог уйти
+// частями, поэтому клиенту ничего не дописывается, а паника уходит в журнал.
+func (s *Server) rawHandler(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer s.recoverRaw(r)
 		h.ServeHTTP(w, r)
-	}))
+	})
 }
 
 // route собирает маршрут: предел тела, учёт запроса и обработчик. Посредник

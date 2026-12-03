@@ -39,6 +39,9 @@ func (r *testRegistry) HTTP(method, path string, h core.Handler) {
 // HTTPRaw не используется: модуль задач сырых маршрутов не объявляет.
 func (r *testRegistry) HTTPRaw(string, string, http.Handler) {}
 
+// HTTPUpdates не используется: модуль задач маршрутов обновлений не объявляет.
+func (r *testRegistry) HTTPUpdates(string, string, http.Handler) {}
+
 func (r *testRegistry) Job(kind string, spec jobs.Spec) error {
 	r.specs[jobs.Kind(kind)] = spec
 	return nil

@@ -46,6 +46,14 @@ const (
 	// ход, но выполняется в очереди.
 	generateKind = jobs.Kind("demo.generate")
 
+	// progressKind — вид работы с ходом, видимым снаружи: каждый шаг попадает
+	// в снимок, который отдаёт маршрут обновлений. progressKey не даёт
+	// поставить второй такой ход, пока первый жив.
+	progressKind      = jobs.Kind("demo.progress")
+	progressKey       = "demo/progress"
+	progressSteps     = 6
+	progressStepDelay = 500 * time.Millisecond
+
 	// defaultMinIdle — сколько простоя нужно виду demo.echo по умолчанию.
 	// Порог у вида, а не у класса: разные виды ждут разное время.
 	defaultMinIdle = 3 * time.Second
@@ -63,6 +71,11 @@ type module struct {
 	events  *events.Scheduler
 	slot    *gate.Gate
 	watch   *watchService
+	// progress — ход демонстрационной работы для экрана: очередь хранит
+	// намерение, а шаги — здесь. progressDelay — пауза между шагами; в
+	// проверках она нулевая, чтобы не ждать три секунды.
+	progress      *progressRun
+	progressDelay time.Duration
 
 	// period и minIdle приходят настройками модуля: период события и порог
 	// простоя вида demo.echo.
@@ -93,14 +106,16 @@ func New(disp *jobs.Dispatcher, j journal.Writer, states func() []service.State,
 	}
 
 	return &module{
-		disp:    disp,
-		journal: j,
-		states:  states,
-		events:  ev,
-		slot:    slot,
-		watch:   newWatch(),
-		period:  period,
-		minIdle: idle,
+		disp:          disp,
+		journal:       j,
+		states:        states,
+		events:        ev,
+		slot:          slot,
+		watch:         newWatch(),
+		progress:      &progressRun{},
+		period:        period,
+		minIdle:       idle,
+		progressDelay: progressStepDelay,
 	}, nil
 }
 
@@ -175,6 +190,11 @@ func (m *module) Register(r core.Registry) error {
 	r.HTTP("POST", "/api/demo/generate", m.generate)
 	// Поток порций: ответ нельзя собрать заранее, поэтому маршрут сырой.
 	r.HTTPRaw("GET", "/api/demo/stream", http.HandlerFunc(m.stream))
+	// Обновления хода работы: маршрут не считается действием человека,
+	// иначе открытый канал запирал бы ту самую работу, которую показывает.
+	r.HTTP("POST", "/api/demo/progress", m.startProgress)
+	r.HTTP("GET", "/api/demo/progress", m.progressSnapshot)
+	r.HTTPUpdates("GET", "/api/demo/progress/events", http.HandlerFunc(m.progressEvents))
 
 	if err := r.Job(string(kind), jobs.Spec{
 		Class:       jobs.ClassBackground,
@@ -197,6 +217,21 @@ func (m *module) Register(r core.Registry) error {
 		Handler:     m.generateJob,
 		MaxAttempts: 1,
 		Timeout:     30 * time.Second,
+	}); err != nil {
+		return err
+	}
+
+	// Работа с прогрессом: шаги идут по одному, а снаружи их видно через
+	// маршрут обновлений. Класс фоновый: канал обновлений не считается
+	// действием человека, поэтому работа начинается, хотя он открыт.
+	// Порог простоя тот же, что у demo.echo: так видно, что канал не
+	// отменяет ожидание, а только перестаёт его продлевать.
+	if err := r.Job(string(progressKind), jobs.Spec{
+		Class:       jobs.ClassBackground,
+		Handler:     m.progressJob,
+		MaxAttempts: 1,
+		Timeout:     20 * time.Second,
+		MinIdle:     m.minIdle,
 	}); err != nil {
 		return err
 	}
@@ -724,9 +759,15 @@ type fieldError struct {
 // stream отдаёт порции по мере готовности: обычный обработчик обязан вернуть
 // значение целиком, поэтому такой ответ идёт сырым маршрутом. Модуль сам
 // пишет формат, заголовки и тела порций; движок считает запрос и ловит панику.
+//
+// У каждой порции есть id, поэтому оборванное соединение продолжается
+// с последней полученной, а не с начала. breakAt закрывает связь нарочно:
+// так продолжение видно без обрыва сети руками.
 func (m *module) stream(w http.ResponseWriter, r *http.Request) {
 	parts := intParam(r, "parts", 5, 1, 20)
 	ms := intParam(r, "ms", 300, 0, 5000)
+	breakAt := intParam(r, "breakAt", 0, 0, 20)
+	last := lastEventID(r)
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -739,18 +780,170 @@ func (m *module) stream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 
-	for i := 1; i <= parts; i++ {
+	// Продолжать нечем: клиент уже получил больше порций, чем есть в этом
+	// потоке. Вместо продолжения отдаётся полное состояние — клиент покажет
+	// его заново, а не склеит хвост.
+	if last > parts {
+		writeStreamReset(w, parts)
+		flusher.Flush()
+		m.log("stream", map[string]any{"parts": parts, "reset": last})
+		return
+	}
+
+	// Всё уже получено, не хватало только признака конца.
+	if last == parts {
+		fmt.Fprint(w, "data: {\"done\":true}\n\n")
+		flusher.Flush()
+		return
+	}
+
+	for i := last + 1; i <= parts; i++ {
 		if err := wait(r.Context(), time.Duration(ms)*time.Millisecond); err != nil {
 			// Клиент закрыл соединение: писать больше некому.
 			return
 		}
-		fmt.Fprintf(w, "data: {\"part\":%d}\n\n", i)
+		fmt.Fprintf(w, "id: %d\ndata: {\"part\":%d}\n\n", i, i)
 		flusher.Flush()
+
+		// Нарочный обрыв: следующая подписка придёт с Last-Event-ID,
+		// поэтому уже показанные порции не повторятся.
+		if breakAt > 0 && i == breakAt {
+			m.log("stream", map[string]any{"parts": parts, "broken_at": i})
+			return
+		}
 	}
 	fmt.Fprint(w, "data: {\"done\":true}\n\n")
 	flusher.Flush()
 
-	m.log("stream", map[string]any{"parts": parts, "ms": ms})
+	m.log("stream", map[string]any{"parts": parts, "ms": ms, "from": last + 1})
+}
+
+// lastEventID разбирает заголовок продолжения. Браузер присылает его после
+// переподключения, если сервер ставил id. Пустое значение или мусор означают
+// «начать сначала»: повтор порции лучше пропуска.
+func lastEventID(r *http.Request) int {
+	raw := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+// streamReset — полное состояние потока для события reset: сколько порций
+// всего и какие именно. Клиент по нему очищает показанное и рисует заново.
+type streamReset struct {
+	Total int   `json:"total"`
+	Parts []int `json:"parts"`
+}
+
+// writeStreamReset отдаёт событие reset и ничего больше: продолжать нечем,
+// поток закрывается.
+func writeStreamReset(w http.ResponseWriter, parts int) {
+	list := make([]int, 0, parts)
+	for i := 1; i <= parts; i++ {
+		list = append(list, i)
+	}
+
+	body, err := json.Marshal(streamReset{Total: parts, Parts: list})
+	if err != nil {
+		// Сериализуется список чисел, отказать здесь нечему; если это всё же
+		// случилось, поток просто закрывается без reset.
+		return
+	}
+	fmt.Fprintf(w, "event: reset\ndata: %s\n\n", body)
+}
+
+// startProgress ставит работу с ходом и отдаёт её начальный снимок.
+// Повторное нажатие, пока ход жив, второй работы не заводит: экран получает
+// тот же ход, а ключ не даёт очереди поставить дубль.
+func (m *module) startProgress(r *http.Request) (any, error) {
+	current := m.progress.snapshot()
+	if current.State == progressQueued || current.State == progressRunning {
+		return current, nil
+	}
+
+	m.progress.reset(progressSteps)
+	if _, err := m.disp.Enqueue(r.Context(), jobs.Request{
+		Kind:  progressKind,
+		Class: jobs.ClassBackground,
+		Key:   progressKey,
+	}); err != nil {
+		return nil, err
+	}
+	return m.progress.snapshot(), nil
+}
+
+// progressJob выполняет шаги с паузой: после каждого шага снимок для экрана
+// меняется, поэтому полоса наполняется на глазах. Условия остановки два:
+// конец шагов и отмена контекста при остановке приложения.
+func (m *module) progressJob(ctx context.Context, job jobs.Job) error {
+	m.progress.run()
+	for i := 0; i < progressSteps; i++ {
+		if err := wait(ctx, m.progressDelay); err != nil {
+			m.progress.fail()
+			return err
+		}
+		m.progress.step()
+	}
+	m.progress.finish()
+	m.log("progress", map[string]any{"steps": progressSteps})
+	return nil
+}
+
+// progressSnapshot отдаёт текущий ход: страница после обновления показывает
+// его, не дожидаясь следующего запуска.
+func (m *module) progressSnapshot(*http.Request) (any, error) {
+	return m.progress.snapshot(), nil
+}
+
+// progressEvents отдаёт ход работы потоком: снимок сразу и затем по тику,
+// пока работа идёт. Когда ход закончен или ещё не начинался, поток
+// закрывается — подписываться больше не на что, а клиент не должен
+// переподключаться к законченному ходу.
+func (m *module) progressEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "поток не поддерживается", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+
+	// send отдаёт снимок и отвечает, осталось ли что ждать.
+	send := func() bool {
+		snap := m.progress.snapshot()
+		body, err := json.Marshal(snap)
+		if err != nil {
+			return false
+		}
+		fmt.Fprintf(w, "data: %s\n\n", body)
+		flusher.Flush()
+		return snap.State == progressQueued || snap.State == progressRunning
+	}
+
+	if !send() {
+		return
+	}
+
+	ticker := time.NewTicker(300 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			if !send() {
+				return
+			}
+		}
+	}
 }
 
 // intParam читает целое из строки запроса в заданных границах: пример не

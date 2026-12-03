@@ -534,6 +534,7 @@ func checkIndex(dir string) error {
 type httpRegistrar interface {
 	HTTP(method, path string, h core.Handler)
 	HTTPRaw(method, path string, h http.Handler)
+	HTTPUpdates(method, path string, h http.Handler)
 }
 
 // discardHTTP — пустой приёмник маршрутов для режима подкоманды.
@@ -542,6 +543,8 @@ type discardHTTP struct{}
 func (discardHTTP) HTTP(string, string, core.Handler) {}
 
 func (discardHTTP) HTTPRaw(string, string, http.Handler) {}
+
+func (discardHTTP) HTTPUpdates(string, string, http.Handler) {}
 
 // registry собирает возможности модуля: маршруты уходят HTTP-службе,
 // виды работ — реестру работ, сроки событий — реестру событий, службы —
@@ -560,6 +563,10 @@ func (r *registry) HTTP(method, path string, h core.Handler) {
 
 func (r *registry) HTTPRaw(method, path string, h http.Handler) {
 	r.api.HTTPRaw(method, path, h)
+}
+
+func (r *registry) HTTPUpdates(method, path string, h http.Handler) {
+	r.api.HTTPUpdates(method, path, h)
 }
 
 func (r *registry) Job(kind string, spec jobs.Spec) error {
